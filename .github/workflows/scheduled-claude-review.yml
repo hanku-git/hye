@@ -1,127 +1,163 @@
-  # 저장 위치: <레포>/.github/workflows/scheduled-claude-review.yml
-  name: Scheduled Claude PR Review
+# 저장 위치: <레포>/.github/workflows/scheduled-claude-review.yml
+name: Scheduled Claude PR Review
 
-  on:
-    schedule:
-      # GitHub Actions cron 은 UTC 기준입니다.
-      - cron: '0 1 * * 1-5'   # 평일 10:00 KST (01:00 UTC)
-      - cron: '0 6 * * 1-5'   # 평일 15:00 KST (06:00 UTC)  ← 하루 1회만 원하면 이 줄 삭제
-    workflow_dispatch:         # 필요 시 수동 실행
+on:
+  schedule:
+    # GitHub Actions cron 은 UTC 기준입니다.
+    - cron: '0 1 * * 1-5'   # 평일 10:00 KST (01:00 UTC)
+    - cron: '0 6 * * 1-5'   # 평일 15:00 KST (06:00 UTC)  ← 하루 1회만 원하면 이 줄 삭제
+  workflow_dispatch:         # 필요 시 수동 실행
 
-  # 동시에 한 번만 돌도록 (이전 실행 중복 방지)
-  concurrency:
-    group: scheduled-claude-review
-    cancel-in-progress: false
+# 동시에 한 번만 돌도록 (이전 실행 중복 방지)
+concurrency:
+  group: scheduled-claude-review
+  cancel-in-progress: false
 
-  permissions:
-    contents: read
-    pull-requests: write
-    id-token: write
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write     # 리뷰 완료 표시(커밋 상태)용 — PR 코멘트 대신 중복 방지에 사용
+  id-token: write
 
-  jobs:
-    # 1) 새 커밋이 있어 리뷰가 필요한 PR만 추려서 matrix 로 전달
-    discover:
-      runs-on: ubuntu-latest
-      outputs:
-        matrix: ${{ steps.find.outputs.matrix }}
-        has_prs: ${{ steps.find.outputs.has_prs }}
-      steps:
-        - name: Find PRs with new commits since last review
-          id: find
-          env:
-            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-            REPO: ${{ github.repository }}
-          run: |
-            set -euo pipefail
+jobs:
+  # 1) 새 커밋이 있어 리뷰가 필요한 PR만 추려서 matrix 로 전달
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+      has_prs: ${{ steps.find.outputs.has_prs }}
+    steps:
+      - name: Find PRs needing review (by commit status)
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
 
-            # 열린 non-draft PR 목록 (번호 + 현재 head SHA)
-            prs=$(gh pr list --repo "$REPO" --state open \
-                    --json number,headRefOid,isDraft \
-                    --jq '[.[] | select(.isDraft == false)]')
+          # 열린 non-draft PR 목록 (번호 + 현재 head SHA)
+          prs=$(gh pr list --repo "$REPO" --state open \
+                  --json number,headRefOid,isDraft \
+                  --jq '[.[] | select(.isDraft == false)]')
 
-            out='[]'
-            for row in $(echo "$prs" | jq -r '.[] | @base64'); do
-              num=$(echo "$row" | base64 -d | jq -r '.number')
-              head=$(echo "$row" | base64 -d | jq -r '.headRefOid')
+          out='[]'
+          for row in $(echo "$prs" | jq -r '.[] | @base64'); do
+            num=$(echo "$row" | base64 -d | jq -r '.number')
+            head=$(echo "$row" | base64 -d | jq -r '.headRefOid')
 
-              # 직전 Claude 리뷰가 남긴 마커에서 마지막으로 리뷰된 SHA 추출
-              last=$(gh api "repos/$REPO/issues/$num/comments" --paginate \
-                       --jq '.[].body' \
-                     | grep -oE 'claude-review-sha: [0-9a-f]{7,40}' \
-                     | tail -n1 | awk '{print $2}' || true)
+            # head 커밋에 'claude-review' 상태가 success 로 이미 찍혀 있으면 리뷰 완료된 것 → 스킵
+            state=$(gh api "repos/$REPO/commits/$head/statuses" \
+                      --jq '[.[] | select(.context=="claude-review")][0].state' 2>/dev/null || true)
 
-              # 이미 현재 head 까지 리뷰했으면 스킵 (새 커밋 없음)
-              if [ "$last" = "$head" ]; then
-                echo "PR #$num: up to date ($head) — skip"
-                continue
-              fi
-
-              echo "PR #$num: needs review (last='${last:-none}' head=$head)"
-              out=$(echo "$out" | jq -c \
-                      --arg n "$num" --arg h "$head" --arg b "${last:-}" \
-                      '. + [{number: ($n|tonumber), head: $h, base: $b}]')
-            done
-
-            echo "matrix=$(echo "$out" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
-            if [ "$(echo "$out" | jq 'length')" -gt 0 ]; then
-              echo "has_prs=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "has_prs=false" >> "$GITHUB_OUTPUT"
+            if [ "$state" = "success" ]; then
+              echo "PR #$num: already reviewed ($head) — skip"
+              continue
             fi
 
-    # 2) 추려진 PR 각각을 리뷰하고 인라인 코멘트 작성
-    review:
-      needs: discover
-      if: needs.discover.outputs.has_prs == 'true'
-      runs-on: ubuntu-latest
-      strategy:
-        max-parallel: 1        # 비용/레이트리밋 보호용. 늘려도 됨
-        fail-fast: false
-        matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
-      permissions:
-        contents: read
-        pull-requests: write
-        id-token: write
-      steps:
-        - uses: actions/checkout@v6
-          with:
-            fetch-depth: 0     # 증분 diff(base..head) 위해 전체 히스토리 필요
+            echo "PR #$num: needs review (head=$head)"
+            out=$(echo "$out" | jq -c \
+                    --arg n "$num" --arg h "$head" \
+                    '. + [{number: ($n|tonumber), head: $h}]')
+          done
 
-        - name: Checkout PR head
-          env:
-            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          run: gh pr checkout ${{ matrix.number }} --repo ${{ github.repository }}
+          echo "matrix=$(echo "$out" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
+          if [ "$(echo "$out" | jq 'length')" -gt 0 ]; then
+            echo "has_prs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_prs=false" >> "$GITHUB_OUTPUT"
+          fi
 
-        - uses: anthropics/claude-code-action@v1
-          with:
-            claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-            prompt: |
-              REPO: ${{ github.repository }}
-              PR_NUMBER: ${{ matrix.number }}
-              LAST_REVIEWED_SHA: "${{ matrix.base }}"
-              HEAD_SHA: ${{ matrix.head }}
+  # 2) 추려진 PR 각각을 리뷰 → 결과는 Slack 으로 전송 (PR 에는 코멘트 남기지 않음)
+  review:
+    needs: discover
+    if: needs.discover.outputs.has_prs == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1        # 비용/레이트리밋 보호용. 늘려도 됨
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0     # 증분 diff(base..head) 위해 전체 히스토리 필요
 
-              너는 이 PR을 리뷰하는 시니어 리뷰어다. PR 브랜치는 이미 체크아웃되어 있다.
+      - name: Checkout PR head
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh pr checkout ${{ matrix.number }} --repo ${{ github.repository }}
 
-              [리뷰 범위]
-              - LAST_REVIEWED_SHA 가 비어있으면(첫 리뷰) PR 전체를 본다:
-                  gh pr diff ${{ matrix.number }}
-              - 비어있지 않으면 직전 리뷰 이후의 새 커밋만 본다:
-                  git diff ${{ matrix.base }}..${{ matrix.head }}
-                (필요하면 git log ${{ matrix.base }}..${{ matrix.head }} 로 커밋 내역 확인)
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR_NUMBER: ${{ matrix.number }}
+            HEAD_SHA: ${{ matrix.head }}
 
-              [관점] 버그/정확성, 보안, 성능, 명확성에 집중. 사소한 스타일/취향은 생략.
+            너는 이 PR을 리뷰하는 시니어 리뷰어다. PR 브랜치는 이미 체크아웃되어 있다.
 
-              [출력 규칙]
-              - 구체적 코드 이슈는 mcp__github_inline_comment__create_inline_comment 로
-                해당 라인에 인라인 코멘트 (confirmed: true 로 즉시 게시).
-              - 발견 사항이 없으면 인라인 코멘트는 달지 말 것.
-              - 마지막에 반드시 요약 코멘트 1개를 gh pr comment 로 남긴다.
-                발견이 없어도 "이번 변경에서 특이사항 없음"으로 요약을 남길 것.
-              - 요약 코멘트 본문 맨 끝에 정확히 아래 마커를 포함한다
-                (다음 스케줄 실행이 새 커밋을 감지하는 데 사용됨):
-                  <!-- claude-review-sha: ${{ matrix.head }} -->
-              - 리뷰 내용을 메시지로만 출력하지 말 것. 반드시 GitHub 코멘트로 남길 것.
-            claude_args: |
-              --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(git diff:*),Bash(git log:*),Read,Grep,Glob"
-              --max-turns 30
+            [리뷰 범위] 이 PR의 변경 전체를 본다:
+                gh pr diff ${{ matrix.number }}
+              (필요하면 git log, Read/Grep 으로 주변 맥락 확인)
+
+            [관점] 버그/정확성, 보안, 성능, 명확성에 집중. 사소한 스타일/취향은 생략.
+
+            [출력 규칙 — 매우 중요]
+            - GitHub PR 에는 어떤 코멘트도 남기지 마라. (gh pr comment 등 금지)
+            - 대신 리뷰 결과를 아래 경로의 파일에 마크다운으로 작성하라:
+                ${{ github.workspace }}/claude_review.md
+            - 형식:
+                * 발견된 이슈마다 "- [파일:라인] 문제 요약 + 수정 방향" 한 줄씩
+                * 심각한 것부터 위로
+            - 발견 사항이 전혀 없으면 파일에 정확히 "특이사항 없음" 한 줄만 써라.
+            - 리뷰 내용을 채팅 메시지로만 출력하지 말고 반드시 위 파일에 써라.
+          claude_args: |
+            --allowedTools "Write,Bash(git diff:*),Bash(git log:*),Bash(gh pr diff:*),Bash(gh pr view:*),Read,Grep,Glob"
+            --max-turns 30
+
+      - name: Send review to Slack & mark reviewed
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          PR_NUMBER: ${{ matrix.number }}
+          HEAD_SHA: ${{ matrix.head }}
+        run: |
+          set -euo pipefail
+
+          file="${{ github.workspace }}/claude_review.md"
+          if [ ! -s "$file" ]; then
+            review="(리뷰 파일이 비어 있음 — 확인 필요)"
+          else
+            review="$(cat "$file")"
+          fi
+
+          # PR 메타데이터(제목/URL/작성자)
+          meta=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json title,url,author)
+          title=$(echo "$meta" | jq -r '.title')
+          url=$(echo "$meta"   | jq -r '.url')
+          author=$(echo "$meta" | jq -r '.author.login')
+
+          header=":robot_face: *AI 1차 코드리뷰* — <$url|PR #$PR_NUMBER: $title>  (by $author)"
+          text="$header"$'\n\n'"$review"
+
+          # jq 로 안전하게 JSON 페이로드 구성 (특수문자 이스케이프)
+          payload=$(jq -n --arg t "$text" '{text: $t}')
+
+          # Slack 전송
+          curl -sf -X POST -H 'Content-type: application/json' \
+            --data "$payload" "$SLACK_WEBHOOK_URL" > /dev/null
+          echo "Slack 전송 완료"
+
+          # 리뷰 완료 표시 (다음 실행이 이 커밋을 중복 리뷰하지 않도록)
+          gh api -X POST "repos/$REPO/statuses/$HEAD_SHA" \
+            -f state=success \
+            -f context=claude-review \
+            -f description="AI 1차 리뷰 완료 (Slack 전송)" > /dev/null
+          echo "커밋 상태(claude-review=success) 기록 완료"
